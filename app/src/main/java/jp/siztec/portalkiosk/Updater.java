@@ -4,7 +4,9 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.Signature;
 import android.os.Build;
 
 import org.json.JSONArray;
@@ -21,6 +23,10 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -119,23 +125,51 @@ final class Updater {
         }
         File apk = new File(dir, apkName);
         String actual = download(apkUrl, apk);
-        if (!actual.equalsIgnoreCase(expected)) {
+        if (!actual.equalsIgnoreCase(expected) || !matchesInstalledApp(context, apk, newVersion)) {
             apk.delete();
-            throw new IOException("ハッシュが一致しません");
+            throw new IOException("APKのハッシュ・アプリID・版・署名を検証できませんでした");
         }
         return new Staged(apk, newVersion);
     }
 
     static int currentVersionCode(Context context) {
         try {
-            return (int) context.getPackageManager().getPackageInfo(context.getPackageName(), 0).getLongVersionCode();
+            PackageInfo installed = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            return (int) versionCode(installed);
         } catch (PackageManager.NameNotFoundException e) {
             return Integer.MAX_VALUE;
         }
     }
 
+    private static long versionCode(PackageInfo info) {
+        return Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
+    }
+
+    private static Set<Signature> signers(PackageInfo info) {
+        Signature[] values = Build.VERSION.SDK_INT >= 28
+                ? (info.signingInfo == null ? null : info.signingInfo.getApkContentsSigners())
+                : info.signatures;
+        return values == null ? java.util.Collections.emptySet() : new HashSet<>(Arrays.asList(values));
+    }
+
+    private static boolean matchesInstalledApp(Context context, File apk, int expectedVersion) {
+        int flags = Build.VERSION.SDK_INT >= 28 ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
+        PackageManager manager = context.getPackageManager();
+        PackageInfo candidate = manager.getPackageArchiveInfo(apk.getAbsolutePath(), flags);
+        if (candidate == null || !context.getPackageName().equals(candidate.packageName)
+                || versionCode(candidate) != expectedVersion) return false;
+        try {
+            PackageInfo installed = manager.getPackageInfo(context.getPackageName(), flags);
+            Set<Signature> currentSigners = signers(installed);
+            return expectedVersion > versionCode(installed) && !currentSigners.isEmpty()
+                    && currentSigners.equals(signers(candidate));
+        } catch (PackageManager.NameNotFoundException e) {
+            return false;
+        }
+    }
+
     /** 検証済みのAPKをインストールする。成功するとアプリは更新のため終了する。 */
-    static void install(Context context, File apk) throws IOException {
+    static void install(Context context, File apk, String operationId, BooleanSupplier readyToCommit) throws IOException {
         PackageInstaller installer = context.getPackageManager().getPackageInstaller();
         PackageInstaller.SessionParams params =
                 new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
@@ -154,7 +188,12 @@ final class Updater {
                 }
                 session.fsync(out);
             }
-            Intent intent = new Intent(context, UpdateResultReceiver.class).setAction(ACTION_RESULT);
+            Intent intent = new Intent(context, UpdateResultReceiver.class).setAction(ACTION_RESULT)
+                    .putExtra("operation_id", operationId);
+            if (!readyToCommit.getAsBoolean()) {
+                session.abandon();
+                throw new IOException("操作が始まったため更新を中止しました");
+            }
             int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
             PendingIntent pending = PendingIntent.getBroadcast(context, id, intent, flags);
             session.commit(pending.getIntentSender());

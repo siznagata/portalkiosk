@@ -11,6 +11,8 @@ public class PackageReplacedReceiver extends BroadcastReceiver {
         if (!Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction())) {
             return;
         }
+        context.getSharedPreferences("kiosk_update", Context.MODE_PRIVATE).edit()
+                .putString("last_result", "updated").apply();
         Intent launch = new Intent(context, MainActivity.class);
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         context.startActivity(launch);

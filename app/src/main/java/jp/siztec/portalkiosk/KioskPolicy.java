@@ -32,6 +32,38 @@ final class KioskPolicy {
         return dpm(context).isDeviceOwnerApp(context.getPackageName());
     }
 
+    static boolean applyDisplaySetting(Context context, String command, int value) {
+        if (android.os.Build.VERSION.SDK_INT < 28 || !isDeviceOwner(context)) return false;
+        String key;
+        int setting;
+        if ("system_brightness".equals(command) && value >= 10 && value <= 100) {
+            key = Settings.System.SCREEN_BRIGHTNESS;
+            setting = Math.round(value * 255f / 100f);
+        } else if ("system_sleep".equals(command) && value >= 30 && value <= 86_400) {
+            key = Settings.System.SCREEN_OFF_TIMEOUT;
+            setting = value * 1000;
+        } else if ("system_auto_brightness".equals(command)) {
+            key = Settings.System.SCREEN_BRIGHTNESS_MODE;
+            setting = Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC;
+        } else {
+            return false;
+        }
+        dpm(context).setSystemSetting(admin(context), key, Integer.toString(setting));
+        if (Settings.System.getInt(context.getContentResolver(), key, -1) != setting) return false;
+        if ("system_brightness".equals(command)) {
+            dpm(context).setSystemSetting(admin(context), Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    Integer.toString(Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL));
+            return Settings.System.getInt(context.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS_MODE, -1)
+                    == Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL;
+        }
+        return true;
+    }
+
+    static void reboot(Context context) {
+        if (!isDeviceOwner(context)) throw new SecurityException("Device Owner is required");
+        dpm(context).reboot(admin(context));
+    }
+
     /** 固定表示・起動時の自動起動・カメラ許可などを設定する。起動のたびに呼んでよい（冪等）。 */
     static void apply(Activity activity) {
         if (!isDeviceOwner(activity)) {
@@ -95,6 +127,28 @@ final class KioskPolicy {
             activity.startActivity(intent);
             return true;
         } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    static boolean openAssistedSettings(Activity activity, boolean bluetooth) {
+        if (!isDeviceOwner(activity)) return false;
+        Intent intent = new Intent(bluetooth ? Settings.ACTION_BLUETOOTH_SETTINGS : Settings.ACTION_WIFI_SETTINGS)
+                .setPackage("com.android.settings");
+        ResolveInfo target = activity.getPackageManager().resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY);
+        if (target == null || target.activityInfo == null || !"com.android.settings".equals(target.activityInfo.packageName)
+                || (target.activityInfo.applicationInfo.flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) == 0) {
+            return false;
+        }
+        intent.setClassName(target.activityInfo.packageName, target.activityInfo.name);
+        try {
+            dpm(activity).setLockTaskPackages(admin(activity), new String[] {activity.getPackageName(), "com.android.settings"});
+            dpm(activity).setLockTaskFeatures(admin(activity), DevicePolicyManager.LOCK_TASK_FEATURE_HOME);
+            activity.startActivity(intent);
+            return true;
+        } catch (RuntimeException failure) {
+            apply(activity);
+            startLock(activity);
             return false;
         }
     }

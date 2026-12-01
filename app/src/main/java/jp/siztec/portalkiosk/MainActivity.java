@@ -31,6 +31,7 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+import org.json.JSONObject;
 
 /**
  * 共有端末用の専用表示。設定した接続先（ポータルの共有端末URL）だけを全画面で表示する。
@@ -54,6 +55,14 @@ public class MainActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private FrameLayout root;
     private WebView web;
+    private KioskRemoteView remoteBoard;
+    private boolean managedUpdate;
+    private boolean trustedBoard;
+    private volatile boolean active;
+    private int recoveryAttempts;
+    private boolean recoveryFailed;
+    private boolean recoveringBoard;
+    private int pageGeneration;
     private ValueCallback<Uri[]> filePathCallback;
     private PermissionRequest pendingCameraRequest;
     private boolean errorShown;
@@ -90,7 +99,7 @@ public class MainActivity extends Activity {
                 return;
             }
             p.edit().putLong("last_check", now).apply();
-            checkForUpdate();
+            if (!managedUpdate && remoteBoard == null) checkForUpdate();
         }
     };
 
@@ -105,7 +114,7 @@ public class MainActivity extends Activity {
                         runOnUiThread(new Runnable() {
                             @Override
                             public void run() {
-                                installWhenIdle(staged);
+                                installWhenIdle(staged, SystemClock.elapsedRealtime() + UPDATE_TICK_MS);
                             }
                         });
                     }
@@ -116,25 +125,33 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void installWhenIdle(final Updater.Staged staged) {
-        if (SystemClock.elapsedRealtime() - lastTouchAt < UPDATE_IDLE_MS) {
-            handler.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    installWhenIdle(staged);
-                }
-            }, UPDATE_IDLE_RETRY_MS);
+    private void installWhenIdle(final Updater.Staged staged, long deadline) {
+        long now = SystemClock.elapsedRealtime();
+        if (isFinishing() || isDestroyed() || now >= deadline || managedUpdate || remoteBoard != null) return;
+        String configuredUrl = Config.url(this);
+        if (!KioskPolicy.isDeviceOwner(this) || Config.validateUrl(configuredUrl) != null) return;
+        if (now - lastTouchAt < UPDATE_IDLE_MS || !hasWindowFocus()) {
+            handler.postDelayed(() -> installWhenIdle(staged, deadline), UPDATE_IDLE_RETRY_MS);
             return;
         }
-        worker.execute(new Runnable() {
-            @Override
-            public void run() {
+        long touch = lastTouchAt;
+        readBoardState(KioskMonitor.origin(Uri.parse(configuredUrl)), state -> {
+            if (isFinishing() || isDestroyed() || !configuredUrl.equals(Config.url(this))) return;
+            if (!"current".equals(state) || touch != lastTouchAt || !hasWindowFocus()
+                    || filePathCallback != null || pendingCameraRequest != null) {
+                handler.postDelayed(() -> installWhenIdle(staged, deadline), UPDATE_IDLE_RETRY_MS);
+                return;
+            }
+            worker.execute(() -> {
+                if (touch != lastTouchAt || SystemClock.elapsedRealtime() >= deadline) return;
                 try {
-                    Updater.install(MainActivity.this, staged.apk);
+                    Updater.install(MainActivity.this, staged.apk, null,
+                            () -> active && touch == lastTouchAt && SystemClock.elapsedRealtime() < deadline);
                 } catch (Exception e) {
+                    getSharedPreferences("kiosk_update", MODE_PRIVATE).edit().putString("last_result", "failed").apply();
                     android.util.Log.w("PortalKiosk", "更新のインストールに失敗しました: " + e.getClass().getSimpleName());
                 }
-            }
+            });
         });
     }
 
@@ -148,8 +165,24 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+        trustedBoard = false;
+        recoveringBoard = false;
         lastTouchAt = SystemClock.elapsedRealtime();
+        KioskTelemetryService.recordTouch(lastTouchAt);
+        if (remoteBoard != null && remoteBoard.blocksTouch(ev)) return true;
         return super.dispatchTouchEvent(ev);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        if (remoteBoard != null) {
+            if (event.getAction() == android.view.KeyEvent.ACTION_UP
+                    && event.getKeyCode() == android.view.KeyEvent.KEYCODE_BACK) remoteBoard.close(true);
+            return true;
+        }
+        trustedBoard = false;
+        recoveringBoard = false;
+        return super.dispatchKeyEvent(event);
     }
 
     private final Runnable retry = new Runnable() {
@@ -192,11 +225,15 @@ public class MainActivity extends Activity {
         });
         setContentView(root);
         render();
+        KioskOperationReceipt.activityStarted(this);
+        KioskTelemetryService.attach(this);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        active = true;
+        KioskTelemetryService.sync(this);
         cancelAutoReturn();
         hideSystemUi();
         if (Config.isConfigured(this)) {
@@ -204,6 +241,15 @@ public class MainActivity extends Activity {
             KioskPolicy.startLock(this);
             scheduleUpdates();
         }
+    }
+
+    @Override
+    protected void onPause() {
+        active = false;
+        trustedBoard = false;
+        recoveringBoard = false;
+        if (remoteBoard != null) remoteBoard.close(true);
+        super.onPause();
     }
 
     /** 自動で戻す処理から、すでに前面にいる画面へ届く。固定表示に戻す。 */
@@ -247,6 +293,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (remoteBoard != null) remoteBoard.close(true);
+        KioskTelemetryService.detach(this);
         handler.removeCallbacks(retry);
         handler.removeCallbacks(updateTick);
         handler.removeCallbacks(hideBars);
@@ -259,9 +307,288 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    void readTelemetryBoard(Uri origin, ValueCallback<String> result) {
+        if (!active && getWindowManager().getDefaultDisplay().getState() != android.view.Display.STATE_OFF) {
+            result.onReceiveValue("unknown");
+        } else {
+            readBoardState(origin, result);
+        }
+    }
+
+    void readBoardState(Uri origin, ValueCallback<String> result) {
+        WebView source = web;
+        if (source == null && recoveryFailed) {
+            result.onReceiveValue("recovery_failed");
+            return;
+        }
+        String url = source == null ? null : source.getUrl();
+        Uri page = url == null ? Uri.EMPTY : Uri.parse(url);
+        String path = page.getPath();
+        if (!"https".equals(page.getScheme()) || page.getUserInfo() != null || page.getHost() == null
+                || !origin.equals(KioskMonitor.origin(page)) || !("/".equals(path) || "/signage".equals(path))) {
+            result.onReceiveValue("unknown");
+            return;
+        }
+        final boolean[] finished = {false};
+        long touch = lastTouchAt;
+        Runnable timeout = () -> {
+            finished[0] = true;
+            result.onReceiveValue("unknown");
+        };
+        handler.postDelayed(timeout, 3_000);
+        source.evaluateJavascript(
+                "document.querySelector('[data-kiosk-board]')?.dataset.kioskBoard || 'unknown'",
+                value -> {
+                    if (finished[0]) return;
+                    handler.removeCallbacks(timeout);
+                    trustedBoard = active && touch == lastTouchAt && source == web && url.equals(source.getUrl())
+                            && ("\"current\"".equals(value) || "\"unavailable\"".equals(value));
+                    if (source != web || !url.equals(source.getUrl()) || touch != lastTouchAt) result.onReceiveValue("unknown");
+                    else if ("\"current\"".equals(value)) {
+                        recoveryAttempts = 0;
+                        recoveryFailed = false;
+                        recoveringBoard = false;
+                        result.onReceiveValue("current");
+                    }
+                    else if ("\"unavailable\"".equals(value)) result.onReceiveValue("unavailable");
+                    else result.onReceiveValue("unknown");
+                });
+    }
+
+    void openRemoteBoard(Uri origin, String token, JSONObject offer) {
+        String id = offer.optString("id");
+        String mode = offer.optString("mode");
+        if (!id.matches("[0-9a-f]{32}") || !("view".equals(mode) || "control".equals(mode))) return;
+        if (!active || remoteBoard != null || managedUpdate) return;
+        long touch = lastTouchAt;
+        readBoardState(origin, state -> {
+            if ("current".equals(state) && active && hasWindowFocus() && remoteBoard == null
+                    && !managedUpdate && touch == lastTouchAt && filePathCallback == null && pendingCameraRequest == null) {
+                WebView source = web;
+                int generation = pageGeneration;
+                remoteBoard = new KioskRemoteView(this, root, source, origin, token, id, "control".equals(mode),
+                        () -> source == web && generation == pageGeneration, () -> remoteBoard = null);
+            }
+        });
+    }
+
+    void applyKioskCommand(Uri origin, long deadline, JSONObject command, ValueCallback<Boolean> result) {
+        String kind = command.optString("kind");
+        String id = command.optString("id");
+        int brightness = command.optInt("brightness");
+        WebView source = web;
+        long touch = lastTouchAt;
+        readBoardState(origin, state -> {
+            boolean wake = "wake_screen".equals(kind);
+            boolean recover = "return_board".equals(kind) && "recovery_failed".equals(state)
+                    && recoveryFailed && source == null;
+            boolean onBoard = "current".equals(state) || ("unavailable".equals(state) && (wake || "return_board".equals(kind)));
+            boolean asleep = wake && KioskPolicy.isDeviceOwner(this)
+                    && getWindowManager().getDefaultDisplay().getState() == android.view.Display.STATE_OFF;
+            if ((!onBoard && !recover) || source != web || (!active && !asleep) || (!wake && !hasWindowFocus()) || touch != lastTouchAt
+                    || remoteBoard != null || managedUpdate
+                    || filePathCallback != null || pendingCameraRequest != null
+                    || SystemClock.elapsedRealtime() >= deadline) {
+                result.onReceiveValue(false);
+                return;
+            }
+            if ("wake_screen".equals(kind)) {
+                if (android.os.Build.VERSION.SDK_INT >= 27) setTurnScreenOn(true);
+                else getWindow().addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
+                if (getWindowManager().getDefaultDisplay().getState() != android.view.Display.STATE_ON) {
+                    Intent wakeIntent = new Intent(this, MainActivity.class);
+                    wakeIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                    try {
+                        startActivity(wakeIntent);
+                    } catch (RuntimeException failure) {
+                        // 許可されない機種では下のディスプレイ判定が失敗を返す。
+                    }
+                }
+                handler.postDelayed(() -> {
+                    boolean lit = getWindowManager().getDefaultDisplay().getState() == android.view.Display.STATE_ON;
+                    if (android.os.Build.VERSION.SDK_INT >= 27) setTurnScreenOn(false);
+                    else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
+                    result.onReceiveValue(lit);
+                }, 1_000);
+            } else if ("return_board".equals(kind)) {
+                int before = pageGeneration;
+                if (recover) {
+                    recoveringBoard = true;
+                    render();
+                }
+                else source.reload();
+                awaitPageReady(origin, web, before, Math.min(deadline, SystemClock.elapsedRealtime() + 12_000), result);
+            } else if ("restart_app".equals(kind)) {
+                if (KioskOperationReceipt.prepare(this, id, kind, 0)) recreate();
+                else result.onReceiveValue(false);
+            } else if ("update_app".equals(kind)) {
+                updateFromApprovedRelease(origin, deadline, id, command.optInt("version_code"), result);
+            } else if ("request_wifi_settings".equals(kind) || "request_bt_settings".equals(kind)) {
+                offerLocalSettings("request_bt_settings".equals(kind), deadline, result);
+            } else if ("system_brightness".equals(kind) || "system_auto_brightness".equals(kind) || "system_sleep".equals(kind)
+                    || "restore_kiosk".equals(kind) || "reboot_device".equals(kind)) {
+                runOwnerMaintenance(kind, id, brightness, command.optInt("sleep_seconds"), result);
+            } else if ("brightness".equals(kind) && brightness >= 1 && brightness <= 100) {
+                WindowManager.LayoutParams attributes = getWindow().getAttributes();
+                attributes.screenBrightness = brightness / 100f;
+                getWindow().setAttributes(attributes);
+                result.onReceiveValue(true);
+            } else if ("reload_board".equals(kind)) {
+                // 同じJSタスクで掲示板の存在を確認してから、既存の再取得だけを行う。
+                source.evaluateJavascript("(() => { const board = document.querySelector(" +
+                        "'[data-kiosk-board=current]'); if (!board) return false;" +
+                        "board.dispatchEvent(new Event('kiosk-reload')); return true; })()",
+                        value -> {
+                            if (!"true".equals(value)) result.onReceiveValue(false);
+                            else awaitBoardReload(source, source.getUrl(),
+                                    Math.min(deadline, SystemClock.elapsedRealtime() + 8_000), result);
+                        });
+            } else {
+                result.onReceiveValue(false);
+            }
+        });
+    }
+
+    private void offerLocalSettings(boolean bluetooth, long deadline, ValueCallback<Boolean> result) {
+        if (!KioskPolicy.isDeviceOwner(this) || SystemClock.elapsedRealtime() < lockedUntil) {
+            result.onReceiveValue(false);
+            return;
+        }
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        input.setHint("管理者PIN");
+        String setting = bluetooth ? "Bluetooth" : "Wi-Fi";
+        boolean[] opened = {false};
+        AlertDialog prompt = new AlertDialog.Builder(this)
+                .setTitle(setting + "の現地保守")
+                .setMessage("管理PCから設定を開く依頼がありました。設定変更と接続の復旧は端末で行ってください。")
+                .setView(input)
+                .setNegativeButton("閉じる", null)
+                .setPositiveButton("設定を開く", (dialog, which) -> {
+                    if (!active || SystemClock.elapsedRealtime() >= deadline) return;
+                    if (!Config.verifyPin(this, input.getText().toString())) {
+                        recordPinFailure();
+                        return;
+                    }
+                    pinFailures = 0;
+                    opened[0] = KioskPolicy.openAssistedSettings(this, bluetooth);
+                    if (opened[0]) scheduleAutoReturn();
+                })
+                .create();
+        prompt.setOnDismissListener(dialog -> result.onReceiveValue(opened[0]));
+        prompt.show();
+        handler.postDelayed(() -> { if (prompt.isShowing()) prompt.dismiss(); },
+                Math.max(0, deadline - SystemClock.elapsedRealtime()));
+    }
+
+    private void awaitPageReady(Uri origin, WebView source, int before, long deadline, ValueCallback<Boolean> result) {
+        if (!active || source != web || SystemClock.elapsedRealtime() >= deadline) {
+            result.onReceiveValue(false);
+            return;
+        }
+        handler.postDelayed(() -> readBoardState(origin, state -> {
+            if ("current".equals(state) && before != pageGeneration) result.onReceiveValue(true);
+            else awaitPageReady(origin, source, before, deadline, result);
+        }), 700);
+    }
+
+    private void runOwnerMaintenance(String kind, String id, int brightness, int sleep, ValueCallback<Boolean> result) {
+        if (!KioskPolicy.isDeviceOwner(this)) {
+            result.onReceiveValue(false);
+            return;
+        }
+        Toast.makeText(this, "管理者が端末を保守しています", Toast.LENGTH_SHORT).show();
+        try {
+            if ("reboot_device".equals(kind)) {
+                int boot = KioskOperationReceipt.bootCount(this);
+                if (boot < 0 || !KioskOperationReceipt.prepare(this, id, kind, boot)) {
+                    result.onReceiveValue(false);
+                    return;
+                }
+                KioskPolicy.reboot(this);
+                return;
+            }
+            KioskPolicy.apply(this);
+            KioskPolicy.startLock(this);
+            boolean changed = "restore_kiosk".equals(kind)
+                    ? getSystemService(android.app.ActivityManager.class).getLockTaskModeState()
+                        == android.app.ActivityManager.LOCK_TASK_MODE_LOCKED
+                    : KioskPolicy.applyDisplaySetting(this, kind, "system_sleep".equals(kind) ? sleep : brightness);
+            Toast.makeText(this, "端末の保守を終了しました", Toast.LENGTH_SHORT).show();
+            result.onReceiveValue(changed);
+        } catch (RuntimeException error) {
+            KioskOperationReceipt.clear(this, id);
+            result.onReceiveValue(false);
+        }
+    }
+
+    private void updateFromApprovedRelease(Uri origin, long deadline, String id, int expected, ValueCallback<Boolean> result) {
+        if (!KioskPolicy.isDeviceOwner(this) || !Updater.isEnabled() || expected <= Updater.currentVersionCode(this)) {
+            result.onReceiveValue(false);
+            return;
+        }
+        managedUpdate = true;
+        String registration = Config.url(this);
+        worker.execute(() -> {
+            Updater.Staged candidate = null;
+            try {
+                candidate = Updater.fetch(this);
+            } catch (Exception ignored) {
+                // 失敗の状態だけを報告する。
+            }
+            final Updater.Staged staged = candidate;
+            runOnUiThread(() -> readBoardState(origin, state -> {
+                if (staged == null || staged.versionCode != expected || !active || !hasWindowFocus()
+                        || !registration.equals(Config.url(this)) || !"current".equals(state)
+                        || filePathCallback != null || pendingCameraRequest != null
+                        || SystemClock.elapsedRealtime() >= deadline
+                        || SystemClock.elapsedRealtime() - lastTouchAt < UPDATE_IDLE_MS
+                        || !KioskOperationReceipt.prepare(this, id, "update_app", expected)) {
+                    managedUpdate = false;
+                    result.onReceiveValue(false);
+                    return;
+                }
+                long touch = lastTouchAt;
+                worker.execute(() -> {
+                    try {
+                        if (touch != lastTouchAt || SystemClock.elapsedRealtime() >= deadline) {
+                            KioskOperationReceipt.failed(this, id);
+                        } else {
+                            Updater.install(this, staged.apk, id,
+                                    () -> active && touch == lastTouchAt && SystemClock.elapsedRealtime() < deadline);
+                        }
+                    } catch (Exception error) {
+                        KioskOperationReceipt.failed(this, id);
+                    } finally {
+                        runOnUiThread(() -> managedUpdate = false);
+                    }
+                });
+            }));
+        });
+    }
+
+    private void awaitBoardReload(WebView source, String url, long deadline, ValueCallback<Boolean> result) {
+        if (source != web || url == null || !url.equals(source.getUrl())
+                || SystemClock.elapsedRealtime() >= deadline) {
+            result.onReceiveValue(false);
+            return;
+        }
+        source.evaluateJavascript(
+                "document.querySelector('[data-kiosk-board]')?.dataset.kioskReload || 'failed'",
+                value -> {
+                    if ("\"pending\"".equals(value)) {
+                        handler.postDelayed(() -> awaitBoardReload(source, url, deadline, result), 500);
+                    } else {
+                        result.onReceiveValue("\"succeeded\"".equals(value) && source == web
+                                && url.equals(source.getUrl()) && SystemClock.elapsedRealtime() < deadline);
+                    }
+                });
+    }
+
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus && remoteBoard != null) remoteBoard.close(true);
         if (hasFocus) {
             hideSystemUi();
         }
@@ -301,6 +628,7 @@ public class MainActivity extends Activity {
     // ---- 画面の組み立て ----
 
     private void render() {
+        KioskTelemetryService.sync(this);
         root.removeAllViews();
         if (web != null) {
             handler.removeCallbacks(retry);
@@ -439,16 +767,19 @@ public class MainActivity extends Activity {
                             showAdminMenu();
                             return;
                         }
-                        pinFailures++;
-                        if (pinFailures >= MAX_PIN_FAILURES) {
-                            pinFailures = 0;
-                            lockedUntil = SystemClock.elapsedRealtime() + LOCKOUT_MS;
-                        }
-                        Toast.makeText(MainActivity.this, "PINが違います。", Toast.LENGTH_SHORT).show();
+                        recordPinFailure();
                     }
                 })
                 .setNegativeButton("キャンセル", null)
                 .show();
+    }
+
+    private void recordPinFailure() {
+        if (++pinFailures >= MAX_PIN_FAILURES) {
+            pinFailures = 0;
+            lockedUntil = SystemClock.elapsedRealtime() + LOCKOUT_MS;
+        }
+        Toast.makeText(this, "PINが違います。", Toast.LENGTH_SHORT).show();
     }
 
     private void showAdminMenu() {
@@ -540,6 +871,48 @@ public class MainActivity extends Activity {
     }
 
     private final class KioskWebViewClient extends WebViewClient {
+        @Override
+        public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+            trustedBoard = false;
+            if (recoveringBoard && !java.util.Objects.equals(Config.url(MainActivity.this), url)) {
+                Uri uri = Uri.parse(url);
+                if (!isAllowedUri(uri) || !("/".equals(uri.getPath()) || "/signage".equals(uri.getPath()))) {
+                    recoveringBoard = false;
+                }
+            }
+            pageGeneration++;
+            if (remoteBoard != null) remoteBoard.close(true);
+        }
+
+        @Override
+        public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+            if (view != web) return true;
+            boolean recover = (trustedBoard || recoveringBoard) && active
+                    && filePathCallback == null && pendingCameraRequest == null;
+            trustedBoard = false;
+            pageGeneration++;
+            if (remoteBoard != null) remoteBoard.close(true);
+            root.removeAllViews();
+            web = null;
+            view.destroy();
+            int attempt = ++recoveryAttempts;
+            Button restore = new Button(MainActivity.this);
+            restore.setText("表示を開き直す");
+            restore.setOnClickListener(button -> render());
+            root.addView(restore);
+            if (recover && attempt <= 3) {
+                recoveringBoard = true;
+                handler.postDelayed(() -> {
+                    if (active && web == null && recoveringBoard) render();
+                    else if (web == null) recoveryFailed = recoveringBoard;
+                }, 2_000L << (attempt - 1));
+            } else {
+                recoveryFailed = recover;
+                recoveringBoard = false;
+            }
+            return true;
+        }
+
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             // 設定した接続先のホスト以外は開かない
