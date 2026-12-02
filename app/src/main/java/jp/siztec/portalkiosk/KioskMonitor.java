@@ -39,6 +39,9 @@ final class KioskMonitor implements SensorEventListener {
     private static final long SLEEP_TRANSITION_MS = 90_000;
     private static final long FACE_DOWN_MS = 30_000;
     private static final long SENSOR_GAP_MS = 2_000;
+    /** 明るさがこの値（lux）未満の状態が続くと、画面の前を物が覆っているとみなす。 */
+    private static final float COVERED_LUX = 2f;
+    private static final long COVERED_MS = 30_000;
     private static final Object SEQUENCE_LOCK = new Object();
 
     private final Context context;
@@ -49,6 +52,8 @@ final class KioskMonitor implements SensorEventListener {
     private final SensorManager sensors;
     private long lastSensorAt = -1;
     private long faceDownSince = -1;
+    private long darkSince = -1;
+    private boolean lightKnown;
     private int angle;
     private boolean accelerometer;
     private boolean validSensor;
@@ -71,6 +76,7 @@ final class KioskMonitor implements SensorEventListener {
             } else if (transitionWakeLock.isHeld()) {
                 transitionWakeLock.release();
             }
+            if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) startLightSensor();
             reportScreenChange();
         }
     };
@@ -93,7 +99,26 @@ final class KioskMonitor implements SensorEventListener {
         } else {
             context.registerReceiver(screenChanges, filter);
         }
+        startLightSensor();
         handler.post(tick);
+    }
+
+    /** 明るさセンサーを（再）登録する。画面を点けた直後に、現在の明るさを取り直すため。 */
+    private void startLightSensor() {
+        darkSince = -1;
+        lightKnown = false;
+        if (sensors == null) return;
+        Sensor light = sensors.getDefaultSensor(Sensor.TYPE_LIGHT);
+        if (light == null) return;
+        sensors.unregisterListener(this, light);
+        sensors.registerListener(this, light, SensorManager.SENSOR_DELAY_NORMAL);
+    }
+
+    /** 画面が点灯していて、暗い状態が続いているとき true。センサーがない・値が未取得のときは null。 */
+    private Boolean covered(boolean faceDownNow, Boolean screenOn) {
+        if (!lightKnown || screenOn == null) return null;
+        if (!screenOn || faceDownNow) return false;
+        return darkSince >= 0 && SystemClock.elapsedRealtime() - darkSince >= COVERED_MS;
     }
 
     void stop() {
@@ -113,7 +138,9 @@ final class KioskMonitor implements SensorEventListener {
         faceDownSince = -1;
         validSensor = false;
         if (sensors == null) return;
-        sensors.unregisterListener(this);
+        // 明るさセンサーの登録は残し、向きのセンサーだけ登録し直す。
+        sensors.unregisterListener(this, sensors.getDefaultSensor(Sensor.TYPE_GRAVITY));
+        sensors.unregisterListener(this, sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER));
         if (angle == 0) return;
         Sensor source = sensors.getDefaultSensor(Sensor.TYPE_GRAVITY);
         accelerometer = source == null;
@@ -123,6 +150,12 @@ final class KioskMonitor implements SensorEventListener {
 
     @Override
     public void onSensorChanged(SensorEvent event) {
+        if (event.sensor.getType() == Sensor.TYPE_LIGHT) {
+            lightKnown = true;
+            if (event.values[0] >= COVERED_LUX) darkSince = -1;
+            else if (darkSince < 0) darkSince = SystemClock.elapsedRealtime();
+            return;
+        }
         long at = TimeUnit.NANOSECONDS.toMillis(event.timestamp);
         double x = event.values[0], y = event.values[1], z = event.values[2];
         if (angle == 0 || (lastSensorAt >= 0 && at <= lastSensorAt)) return;
@@ -148,6 +181,7 @@ final class KioskMonitor implements SensorEventListener {
 
     @Override
     public void onAccuracyChanged(Sensor sensor, int accuracy) {
+        if (sensor.getType() == Sensor.TYPE_LIGHT) return;
         if (accuracy == SensorManager.SENSOR_STATUS_UNRELIABLE) {
             lastSensorAt = -1;
             faceDownSince = -1;
@@ -293,7 +327,9 @@ final class KioskMonitor implements SensorEventListener {
             payload.put("update_state", context.getSharedPreferences("kiosk_update", Context.MODE_PRIVATE)
                     .getString("last_result", "unknown"));
             payload.put("screen_on", screenOn);
-            payload.put("face_down", faceDown(now));
+            Boolean faceDownNow = faceDown(now);
+            payload.put("face_down", faceDownNow);
+            payload.put("covered", covered(Boolean.TRUE.equals(faceDownNow), screenOn));
             payload.put("board_state", boardState);
             long lastTouchAt = KioskTelemetryService.lastTouch();
             if (lastTouchAt >= 0 && now - lastTouchAt <= TimeUnit.DAYS.toMillis(1)) {
