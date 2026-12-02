@@ -41,11 +41,16 @@ final class KioskMonitor implements SensorEventListener {
     private static final long SENSOR_GAP_MS = 2_000;
     /** 明るさがこの値（lux）未満の状態が続くと、画面の前を物が覆っているとみなす。 */
     private static final float COVERED_LUX = 2f;
-    /** 普段（直近10分の最大）の明るさがこの値以上のとき、その30%未満への低下も「覆われている」とみなす。 */
+    /**
+     * 普段（直近10分の明るさの中央値）がこの値以上のとき、その75%未満への低下も「覆われている」とみなす。
+     * 実測：薄い紙1枚で 1092lux → 687lux（約63%）。最大値ではなく中央値を使い、一瞬の強い光に引きずられないようにする。
+     */
     private static final float BASELINE_MIN_LUX = 30f;
-    private static final float BASELINE_RATIO = 0.3f;
+    private static final float BASELINE_RATIO = 0.75f;
+    private static final int BASELINE_MIN_SAMPLES = 5;
     private static final long BASELINE_WINDOW_MS = 10 * 60_000;
-    private static final long COVERED_MS = 30_000;
+    private static final long COVERED_MS = 45_000;
+    private static final long CLEAR_MS = 60_000;
     private static final Object SEQUENCE_LOCK = new Object();
 
     private final Context context;
@@ -56,7 +61,11 @@ final class KioskMonitor implements SensorEventListener {
     private final SensorManager sensors;
     private long lastSensorAt = -1;
     private long faceDownSince = -1;
+    /** 管理画面の「明るさの基準をリセット」の要求。次の判定で、いまの明るさを普段の基準にし直す。 */
+    static volatile boolean resetLightRequested;
     private long darkSince = -1;
+    /** 覆われた状態から明るさが戻り始めた時刻。戻った状態が続くまで解除しない（出入りの繰り返しを防ぐ）。 */
+    private long brightSince = -1;
     private boolean lightKnown;
     private float lastLux;
     /** 直近の明るさの記録（時刻, lux）。薄い紙のように光が透ける覆いは、普段の明るさからの低下で見分ける。 */
@@ -123,10 +132,27 @@ final class KioskMonitor implements SensorEventListener {
     }
 
     /** 画面が点灯していて、暗い状態が続いているとき true。センサーがない・値が未取得のときは null。 */
+    private void applyLightReset() {
+        if (!resetLightRequested) return;
+        resetLightRequested = false;
+        darkSince = -1;
+        brightSince = -1;
+        luxHistory.clear();
+        // いまの明るさを普段の基準にする（設置場所を変えた場合など）。
+        long at = SystemClock.elapsedRealtime();
+        for (int i = 0; i < BASELINE_MIN_SAMPLES; i++) luxHistory.addLast(new float[] {at, lastLux});
+    }
+
     private Boolean covered(boolean faceDownNow, Boolean screenOn) {
+        applyLightReset();
         if (!lightKnown || screenOn == null) return null;
         if (!screenOn || faceDownNow) return false;
-        return darkSince >= 0 && SystemClock.elapsedRealtime() - darkSince >= COVERED_MS;
+        long now = SystemClock.elapsedRealtime();
+        if (brightSince >= 0 && now - brightSince >= CLEAR_MS) {
+            darkSince = -1;
+            brightSince = -1;
+        }
+        return darkSince >= 0 && now - darkSince >= COVERED_MS;
     }
 
     void stop() {
@@ -161,18 +187,33 @@ final class KioskMonitor implements SensorEventListener {
         if (event.sensor.getType() == Sensor.TYPE_LIGHT) {
             lightKnown = true;
             float lux = event.values[0];
+            lastLux = lux;
+            applyLightReset();
             long at = SystemClock.elapsedRealtime();
             lastLux = lux;
             // 覆われている間は、普段の明るさの記録を更新・削除しない（解除されるまで基準を保つ）。
             float baseline = 0;
-            for (float[] entry : luxHistory) baseline = Math.max(baseline, entry[1]);
+            if (luxHistory.size() >= BASELINE_MIN_SAMPLES) {
+                float[] values = new float[luxHistory.size()];
+                int index = 0;
+                for (float[] entry : luxHistory) values[index++] = entry[1];
+                java.util.Arrays.sort(values);
+                baseline = values[values.length / 2];
+            }
             boolean dark = lux < COVERED_LUX || (baseline >= BASELINE_MIN_LUX && lux < baseline * BASELINE_RATIO);
             if (!dark) {
-                darkSince = -1;
-                luxHistory.addLast(new float[] {at, lux});
-                while (!luxHistory.isEmpty() && at - luxHistory.peekFirst()[0] > BASELINE_WINDOW_MS) luxHistory.removeFirst();
-            } else if (darkSince < 0) {
-                darkSince = at;
+                if (darkSince >= 0 && at - darkSince >= COVERED_MS) {
+                    // 覆われていると判定した後は、明るさが60秒戻り続けるまで解除しない。
+                    if (brightSince < 0) brightSince = at;
+                } else {
+                    darkSince = -1;
+                    brightSince = -1;
+                    luxHistory.addLast(new float[] {at, lux});
+                    while (!luxHistory.isEmpty() && at - luxHistory.peekFirst()[0] > BASELINE_WINDOW_MS) luxHistory.removeFirst();
+                }
+            } else {
+                brightSince = -1;
+                if (darkSince < 0) darkSince = at;
             }
             return;
         }
@@ -344,6 +385,7 @@ final class KioskMonitor implements SensorEventListener {
             payload.put("capabilities", 1 | (android.os.Build.VERSION.SDK_INT >= 29 ? 32 | 64 : 0)
                     | (wakeReady ? 128 : 0)
                     | (owner && KioskAccessibilityService.available() ? 256 : 0)
+                    | 512
                     | (owner && android.os.Build.VERSION.SDK_INT >= 28 ? 2 : 0)
                     | (owner ? 4 : 0) | (owner && Updater.isEnabled() ? 8 : 0)
                     | (owner && android.os.Build.VERSION.SDK_INT >= 28 ? 16 : 0));

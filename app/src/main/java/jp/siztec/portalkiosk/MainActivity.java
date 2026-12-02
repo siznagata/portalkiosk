@@ -493,6 +493,9 @@ public class MainActivity extends Activity {
                 }
                 else source.reload();
                 awaitPageReady(origin, web, before, Math.min(deadline, SystemClock.elapsedRealtime() + 12_000), result);
+            } else if ("reset_light".equals(kind)) {
+                KioskMonitor.resetLightRequested = true;
+                result.onReceiveValue(true);
             } else if ("restart_app".equals(kind)) {
                 if (KioskOperationReceipt.prepare(this, id, kind, 0)) recreate();
                 else result.onReceiveValue(false);
