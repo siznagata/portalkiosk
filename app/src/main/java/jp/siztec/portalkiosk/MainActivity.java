@@ -441,7 +441,7 @@ public class MainActivity extends Activity {
                 if (KioskOperationReceipt.prepare(this, id, kind, 0)) recreate();
                 else result.onReceiveValue(false);
             } else if ("update_app".equals(kind)) {
-                updateFromApprovedRelease(origin, deadline, id, command.optInt("version_code"), result);
+                updateFromLatestRelease(origin, deadline, id, result);
             } else if ("request_wifi_settings".equals(kind) || "request_bt_settings".equals(kind)) {
                 offerLocalSettings("request_bt_settings".equals(kind), deadline, result);
             } else if ("system_brightness".equals(kind) || "system_auto_brightness".equals(kind) || "system_sleep".equals(kind)
@@ -577,8 +577,8 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void updateFromApprovedRelease(Uri origin, long deadline, String id, int expected, ValueCallback<Boolean> result) {
-        if (!KioskPolicy.isDeviceOwner(this) || !Updater.isEnabled() || expected <= Updater.currentVersionCode(this)) {
+    private void updateFromLatestRelease(Uri origin, long deadline, String id, ValueCallback<Boolean> result) {
+        if (!KioskPolicy.isDeviceOwner(this) || !Updater.isEnabled()) {
             result.onReceiveValue(false);
             return;
         }
@@ -593,12 +593,12 @@ public class MainActivity extends Activity {
             }
             final Updater.Staged staged = candidate;
             runOnUiThread(() -> readBoardState(origin, state -> {
-                if (staged == null || staged.versionCode != expected || !active || !hasWindowFocus()
+                if (staged == null || staged.versionCode <= Updater.currentVersionCode(this) || !active || !hasWindowFocus()
                         || !registration.equals(Config.url(this)) || !"current".equals(state)
                         || filePathCallback != null || pendingCameraRequest != null
                         || SystemClock.elapsedRealtime() >= deadline
                         || SystemClock.elapsedRealtime() - lastTouchAt < UPDATE_IDLE_MS
-                        || !KioskOperationReceipt.prepare(this, id, "update_app", expected)) {
+                        || !KioskOperationReceipt.prepare(this, id, "update_app", staged.versionCode)) {
                     managedUpdate = false;
                     result.onReceiveValue(false);
                     return;
