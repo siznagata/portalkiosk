@@ -283,6 +283,7 @@ final class KioskMonitor implements SensorEventListener {
             boolean owner = KioskPolicy.isDeviceOwner(context);
             payload.put("capabilities", 1 | (android.os.Build.VERSION.SDK_INT >= 29 ? 32 | 64 : 0)
                     | (wakeReady ? 128 : 0)
+                    | (owner && KioskAccessibilityService.available() ? 256 : 0)
                     | (owner && android.os.Build.VERSION.SDK_INT >= 28 ? 2 : 0)
                     | (owner ? 4 : 0) | (owner && Updater.isEnabled() ? 8 : 0)
                     | (owner && android.os.Build.VERSION.SDK_INT >= 28 ? 16 : 0));

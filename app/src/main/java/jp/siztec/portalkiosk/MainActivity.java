@@ -389,9 +389,15 @@ public class MainActivity extends Activity {
     void openRemoteBoard(Uri origin, String token, JSONObject offer) {
         String id = offer.optString("id");
         String mode = offer.optString("mode");
-        if (!id.matches("[0-9a-f]{32}") || !("view".equals(mode) || "control".equals(mode))) return;
-        if (!active || remoteBoard != null || managedUpdate) return;
+        if (!id.matches("[0-9a-f]{32}") || !("view".equals(mode) || "control".equals(mode) || "settings".equals(mode))) return;
+        if (!active || remoteBoard != null || managedUpdate) {
+            return;
+        }
         long touch = lastTouchAt;
+        if ("settings".equals(mode)) {
+            openRemoteSettings(origin, token, id, touch);
+            return;
+        }
         readBoardState(origin, state -> {
             if ("current".equals(state) && active && hasWindowFocus() && remoteBoard == null
                     && !managedUpdate && touch == lastTouchAt && filePathCallback == null && pendingCameraRequest == null) {
@@ -400,6 +406,29 @@ public class MainActivity extends Activity {
                 remoteBoard = new KioskRemoteView(this, root, source, origin, token, id, "control".equals(mode),
                         offer.optBoolean("input_results"),
                         () -> source == web && generation == pageGeneration, () -> remoteBoard = null);
+            }
+        });
+    }
+
+    /** 設定画面の遠隔操作。未ログインの掲示板で、現地の操作がない場合だけ、設定アプリを前面にして開始する。 */
+    private void openRemoteSettings(Uri origin, String token, String id, long touch) {
+        if (KioskAccessibilityService.active()) return;
+        if (!KioskPolicy.isDeviceOwner(this) || !KioskAccessibilityService.available()) {
+            KioskAccessibilityService.reject(origin, token, id);
+            return;
+        }
+        readBoardState(origin, state -> {
+            if (!"current".equals(state) || !active || !hasWindowFocus() || touch != lastTouchAt
+                    || remoteBoard != null || managedUpdate || filePathCallback != null || pendingCameraRequest != null
+                    || KioskAccessibilityService.active()) {
+                return;
+            }
+            if (!KioskAccessibilityService.begin(origin, token, id)) {
+                KioskAccessibilityService.reject(origin, token, id);
+            } else if (KioskPolicy.openAssistedSettings(this, false)) {
+                scheduleAutoReturn();
+            } else {
+                KioskAccessibilityService.reject(origin, token, id);
             }
         });
     }

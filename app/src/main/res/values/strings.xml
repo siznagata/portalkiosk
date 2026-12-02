@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">社員ポータル</string>
+    <string name="accessibility_description">管理者がポータルの管理画面から、この端末のWi-Fi設定画面を遠隔で確認・操作するために使います。設定アプリの画面だけを対象にし、管理者が操作している間だけ動作します。</string>
 </resources>
