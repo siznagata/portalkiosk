@@ -65,7 +65,11 @@ final class Updater {
     }
 
     /** 新しいバージョンがあればダウンロードして検証し、なければ null を返す。 */
+    /** 直前の確認で、公開されている最新版が、いまの版以下だった。 */
+    static volatile boolean latestIsCurrent;
+
     static Staged fetch(Context context) throws IOException, JSONException {
+        latestIsCurrent = false;
         if (!isEnabled()) {
             return null;
         }
@@ -90,6 +94,7 @@ final class Updater {
             }
         }
         if (apkUrl == null || newVersion <= currentVersionCode(context)) {
+            latestIsCurrent = apkUrl != null;
             return null;
         }
         String shaUrl = null;

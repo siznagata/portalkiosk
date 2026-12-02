@@ -622,6 +622,7 @@ public class MainActivity extends Activity {
             }
             final Updater.Staged staged = candidate;
             runOnUiThread(() -> readBoardState(origin, state -> {
+                if (staged == null && Updater.latestIsCurrent) KioskMonitor.upToDateCommandId = id;
                 if (staged == null || staged.versionCode <= Updater.currentVersionCode(this) || !active || !hasWindowFocus()
                         || !registration.equals(Config.url(this)) || !"current".equals(state)
                         || filePathCallback != null || pendingCameraRequest != null

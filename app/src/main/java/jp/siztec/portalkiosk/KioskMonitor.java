@@ -58,6 +58,8 @@ final class KioskMonitor implements SensorEventListener {
     private boolean screenReportPending;
     private long lastReportFinishedAt = -SCREEN_REPORT_MIN_MS;
     private boolean closed;
+    /** 更新の指示に対し、すでに最新で更新しなかった指示のID。結果に「すでに最新」を添える。 */
+    static volatile String upToDateCommandId;
     private String resultId;
     private boolean result;
     private String resultUrl;
@@ -217,6 +219,7 @@ final class KioskMonitor implements SensorEventListener {
                 try {
                     payload.put("result_id", sentId);
                     payload.put("result", result);
+                    if (!result && sentId.equals(upToDateCommandId)) payload.put("result_detail", "up_to_date");
                 } catch (JSONException e) {
                     throw new IllegalStateException(e);
                 }
