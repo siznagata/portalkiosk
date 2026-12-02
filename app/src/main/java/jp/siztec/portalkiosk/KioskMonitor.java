@@ -293,6 +293,9 @@ final class KioskMonitor implements SensorEventListener {
         JSONObject remote = response.optJSONObject("remote");
         MainActivity activity = KioskTelemetryService.activity();
         if (activity == null) return;
+        if (response.optBoolean("operating") && response.optBoolean("auto_wake")) {
+            activity.runOnUiThread(() -> activity.autoWakeIfNeeded(origin));
+        }
         if (remote != null) activity.openRemoteBoard(origin, token, remote);
         JSONObject command = response.optJSONObject("command");
         if (command == null) return;

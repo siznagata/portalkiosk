@@ -92,6 +92,26 @@ public class MainActivity extends Activity {
     };
 
     /** 更新の確認（6時間に1回まで）。新しい版があれば、操作がないときにインストールする。 */
+    /** 掲示中のアプリで固定表示が外れたままのとき、自分で元に戻す（現地で解除された場合の自動復旧）。 */
+    private static final long GUARD_MS = 30_000;
+    private int unlockedChecks;
+    private final Runnable guardTick = new Runnable() {
+        @Override
+        public void run() {
+            handler.postDelayed(this, GUARD_MS);
+            boolean unlocked = active && hasWindowFocus() && Config.isConfigured(MainActivity.this)
+                    && KioskPolicy.isDeviceOwner(MainActivity.this) && !managedUpdate && remoteBoard == null
+                    && getSystemService(ActivityManager.class).getLockTaskModeState() == ActivityManager.LOCK_TASK_MODE_NONE;
+            // 管理者の「一時的に解除」は別画面（ホーム等）で行うため、アプリが前面で2回続けて解除のときだけ戻す。
+            unlockedChecks = unlocked ? unlockedChecks + 1 : 0;
+            if (unlockedChecks >= 2) {
+                unlockedChecks = 0;
+                KioskPolicy.apply(MainActivity.this);
+                KioskPolicy.startLock(MainActivity.this);
+            }
+        }
+    };
+
     private final Runnable updateTick = new Runnable() {
         @Override
         public void run() {
@@ -246,6 +266,8 @@ public class MainActivity extends Activity {
             KioskPolicy.startLock(this);
             scheduleUpdates();
         }
+        handler.removeCallbacks(guardTick);
+        handler.postDelayed(guardTick, GUARD_MS);
     }
 
     @Override
@@ -255,6 +277,7 @@ public class MainActivity extends Activity {
         recoveringBoard = false;
         if (remoteBoard != null) remoteBoard.close(true);
         rememberBoardForWake();
+        handler.removeCallbacks(guardTick);
         super.onPause();
     }
 
@@ -447,7 +470,11 @@ public class MainActivity extends Activity {
             boolean wake = "wake_screen".equals(kind);
             boolean recover = "return_board".equals(kind) && "recovery_failed".equals(state)
                     && recoveryFailed && source == null;
-            boolean onBoard = "current".equals(state) || ("unavailable".equals(state) && (wake || "return_board".equals(kind)));
+            // 掲示板が止まって状態を読めないときも、現地で60秒以上操作がなければ、開き直し・再起動で復旧できるようにする。
+            boolean stuck = "unknown".equals(state) && ("return_board".equals(kind) || "restart_app".equals(kind))
+                    && SystemClock.elapsedRealtime() - lastTouchAt >= UPDATE_IDLE_MS;
+            boolean onBoard = "current".equals(state) || stuck
+                    || ("unavailable".equals(state) && (wake || "return_board".equals(kind) || "restart_app".equals(kind)));
             boolean asleep = wake && KioskPolicy.isDeviceOwner(this) && displayState() == Display.STATE_OFF;
             if ((!onBoard && !recover) || source != web || (!active && !asleep) || (!wake && !hasWindowFocus()) || touch != lastTouchAt
                     || remoteBoard != null || managedUpdate
@@ -499,6 +526,25 @@ public class MainActivity extends Activity {
 
     private int displayState() {
         return getWindowManager().getDefaultDisplay().getState();
+    }
+
+    /** 稼働時間内に、画面が1分以上消えたままのとき、自分で点灯する（5分に1回まで）。 */
+    private static final long AUTO_WAKE_AFTER_MS = 60_000;
+    private static final long AUTO_WAKE_RETRY_MS = 5 * 60_000;
+    private long screenOffSince = -1;
+    private long lastAutoWakeAt = -AUTO_WAKE_RETRY_MS;
+
+    void autoWakeIfNeeded(Uri origin) {
+        long now = SystemClock.elapsedRealtime();
+        if (displayState() != Display.STATE_OFF) {
+            screenOffSince = -1;
+            return;
+        }
+        if (screenOffSince < 0) screenOffSince = now;
+        if (now - screenOffSince < AUTO_WAKE_AFTER_MS || now - lastAutoWakeAt < AUTO_WAKE_RETRY_MS) return;
+        if (!canWakeSleepingBoard(origin)) return;
+        lastAutoWakeAt = now;
+        wakeDisplay(now + 10_000, ok -> { });
     }
 
     boolean canWakeSleepingBoard(Uri origin) {
