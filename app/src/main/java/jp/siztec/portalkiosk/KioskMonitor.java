@@ -39,8 +39,6 @@ final class KioskMonitor implements SensorEventListener {
     private static final long SLEEP_TRANSITION_MS = 90_000;
     private static final long FACE_DOWN_MS = 30_000;
     private static final long SENSOR_GAP_MS = 2_000;
-    /** 明るさがこの値（lux）未満の状態が続くと、画面の前を物が覆っているとみなす。 */
-    private static final float COVERED_LUX = 2f;
     /**
      * 普段（直近10分の明るさの中央値）がこの値以上のとき、その75%未満への低下も「覆われている」とみなす。
      * 実測：薄い紙1枚で 1092lux → 687lux（約63%）。最大値ではなく中央値を使い、一瞬の強い光に引きずられないようにする。
@@ -200,7 +198,9 @@ final class KioskMonitor implements SensorEventListener {
                 java.util.Arrays.sort(values);
                 baseline = values[values.length / 2];
             }
-            boolean dark = lux < COVERED_LUX || (baseline >= BASELINE_MIN_LUX && lux < baseline * BASELINE_RATIO);
+            // 絶対値（2lux未満）では判定しない。もともと暗い部屋は、日没や消灯で0luxになるだけで誤検知になるため、
+            // 普段が十分明るい（30lux以上）端末の、普段からの急な低下だけを「覆われている」とみなす。
+            boolean dark = baseline >= BASELINE_MIN_LUX && lux < baseline * BASELINE_RATIO;
             if (!dark) {
                 if (darkSince >= 0 && at - darkSince >= COVERED_MS) {
                     // 覆われていると判定した後は、明るさが60秒戻り続けるまで解除しない。
