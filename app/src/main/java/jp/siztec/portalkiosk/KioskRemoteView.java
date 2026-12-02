@@ -18,6 +18,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import org.json.JSONObject;
+import org.json.JSONException;
 
 import java.io.ByteArrayOutputStream;
 import java.util.HashMap;
@@ -42,11 +43,13 @@ final class KioskRemoteView {
     private final String token;
     private final String lease;
     private final boolean control;
+    private final boolean inputResults;
     private final Runnable onClose;
     private final Map<View, Integer> previousAccessibility = new HashMap<>();
     private final Runnable watchdog = this::checkContact;
     private final Runnable poll = () -> send(false);
     private long contact = SystemClock.elapsedRealtime();
+    private JSONObject inputResult;
     private volatile boolean closed;
     private static final String PROOF = "(() => {"
             + "const root = document.querySelector('[data-kiosk-board=current][data-kiosk-remote]');"
@@ -55,7 +58,7 @@ final class KioskRemoteView {
             + "root.contains(document.elementFromPoint(innerWidth*x,innerHeight*y)));})()";
 
     KioskRemoteView(MainActivity activity, FrameLayout parent, WebView board, Uri origin, String token,
-            String lease, boolean control, BooleanSupplier stillCurrent, Runnable onClose) {
+            String lease, boolean control, boolean inputResults, BooleanSupplier stillCurrent, Runnable onClose) {
         this.activity = activity;
         this.parent = parent;
         this.board = board;
@@ -64,6 +67,7 @@ final class KioskRemoteView {
         this.token = token;
         this.lease = lease;
         this.control = control;
+        this.inputResults = inputResults;
         this.onClose = onClose;
         panel = new LinearLayout(activity);
         panel.setOrientation(LinearLayout.VERTICAL);
@@ -176,11 +180,16 @@ final class KioskRemoteView {
     }
 
     private void transmit(boolean end, Bitmap bitmap) {
+        JSONObject receipt = inputResult;
         worker.execute(() -> {
             JSONObject response = null;
             try {
                 JSONObject payload = new JSONObject().put("id", lease)
                         .put("state", end ? "closed" : bitmap == null ? "loading" : "ready");
+                if (inputResults) {
+                    payload.put("accepts_input_results", true);
+                    if (receipt != null) payload.put("input_result", receipt);
+                }
                 if (bitmap != null) {
                     ByteArrayOutputStream bytes = new ByteArrayOutputStream();
                     if (bitmap.compress(Bitmap.CompressFormat.JPEG, 65, bytes) && bytes.size() <= MAX_JPEG_BYTES) {
@@ -207,7 +216,7 @@ final class KioskRemoteView {
             }
             contact = SystemClock.elapsedRealtime();
             JSONObject gesture = response.optJSONObject("gesture");
-            if (control && ready() && gesture != null) apply(gesture);
+            if (control && gesture != null) apply(gesture, response.optInt("input_id"));
         }
         handler.postDelayed(poll, INTERVAL_MS);
     }
@@ -216,28 +225,58 @@ final class KioskRemoteView {
         return Double.isFinite(value) && value >= 0 && value <= 1;
     }
 
-    private void apply(JSONObject gesture) {
-        String kind = gesture.optString("kind");
-        if ("reload".equals(kind) || "photo".equals(kind)) {
-            board.evaluateJavascript("if (" + PROOF + ") document.querySelector("
-                    + "'[data-kiosk-board=current][data-kiosk-remote] [data-kiosk-remote-action="
-                    + kind + "]')?.click()", null);
+    private void reportInput(int id, String state) {
+        if (!inputResults || id <= 0) return;
+        try {
+            inputResult = new JSONObject().put("id", id).put("state", state);
+        } catch (JSONException ignored) {
+            inputResult = null;
+        }
+    }
+
+    private void apply(JSONObject gesture, int inputId) {
+        if (!ready()) {
+            reportInput(inputId, "board_changed");
             return;
         }
-        double x = gesture.optDouble("x");
-        double y = gesture.optDouble("y");
-        if (!coordinate(x) || !coordinate(y)) return;
-        if ("tap".equals(kind)) {
-            board.evaluateJavascript("if (" + PROOF + ") document.elementFromPoint(innerWidth*" + x + ",innerHeight*" + y
-                    + ")?.closest('[data-kiosk-remote-action=reload],[data-kiosk-remote-action=photo]')?.click()", null);
+        String kind = gesture.optString("kind");
+        String action = null;
+        String click = "if (!target || !root.contains(target) || target.disabled || !target.getClientRects().length)"
+                + " return 'no_target'; target.click(); return 'applied';";
+        if ("reload".equals(kind) || "photo".equals(kind)) {
+            action = "const target = root.querySelector('[data-kiosk-remote-action=" + kind + "]');" + click;
+        } else if ("tap".equals(kind)) {
+            double x = gesture.optDouble("x");
+            double y = gesture.optDouble("y");
+            if (coordinate(x) && coordinate(y)) {
+                action = "const target = document.elementFromPoint(innerWidth*" + x + ",innerHeight*" + y
+                        + ")?.closest('[data-kiosk-remote-action=reload],[data-kiosk-remote-action=photo]');" + click;
+            }
         } else if ("scroll".equals(kind) || "swipe".equals(kind)) {
+            double y = gesture.optDouble("y");
             double endX = gesture.optDouble("end_x");
             double endY = gesture.optDouble("end_y");
-            if (coordinate(endX) && coordinate(endY)) {
-                int delta = (int) ((y - endY) * board.getHeight());
-                board.evaluateJavascript("if (" + PROOF + ") document.querySelector('[data-kiosk-board]')?.scrollBy(0," + delta + ")", null);
+            if (coordinate(y) && coordinate(endX) && coordinate(endY)) {
+                action = "const before = root.scrollTop; root.scrollBy({top: innerHeight * " + (y - endY)
+                        + ", behavior: 'instant'}); return before === root.scrollTop ? 'no_scroll' : 'applied';";
             }
         }
+        if (action == null) {
+            reportInput(inputId, "no_target");
+            return;
+        }
+        board.evaluateJavascript("(() => { if (!(" + PROOF + ")) return 'board_changed';"
+                + "const root = document.querySelector('[data-kiosk-board=current][data-kiosk-remote]');"
+                + action + "})()", value -> {
+            if (closed) return;
+            String state = switch (value == null ? "" : value) {
+                case "\"applied\"" -> "applied";
+                case "\"no_target\"" -> "no_target";
+                case "\"no_scroll\"" -> "no_scroll";
+                default -> "board_changed";
+            };
+            reportInput(inputId, state);
+        });
     }
 
     void close(boolean notify) {

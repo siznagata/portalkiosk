@@ -254,7 +254,32 @@ public class MainActivity extends Activity {
         trustedBoard = false;
         recoveringBoard = false;
         if (remoteBoard != null) remoteBoard.close(true);
+        rememberBoardForWake();
         super.onPause();
+    }
+
+    /**
+     * 画面に触れた直後に電源ボタンで消灯されても、いま表示中が社員未ログインの掲示板なら、
+     * 遠隔点灯を受け付けられるようにする。判定は表示中のDOMで行い、確認中に操作があれば採用しない。
+     */
+    private void rememberBoardForWake() {
+        WebView source = web;
+        String url = source == null ? null : source.getUrl();
+        if (url == null || wakeBoardUrl != null || !Config.isConfigured(this) || isFinishing()) return;
+        Uri page = Uri.parse(url);
+        String path = page.getPath();
+        if (!"https".equals(page.getScheme()) || page.getUserInfo() != null || page.getHost() == null
+                || !("/".equals(path) || "/signage".equals(path))) return;
+        long touch = lastTouchAt;
+        source.evaluateJavascript(
+                "document.querySelector('[data-kiosk-board]')?.dataset.kioskBoard || 'unknown'",
+                value -> {
+                    boolean board = "\"current\"".equals(value) || "\"unavailable\"".equals(value);
+                    if (board && !active && source == web && touch == lastTouchAt && url.equals(source.getUrl())
+                            && wakeBoardUrl == null) {
+                        wakeBoardUrl = url;
+                    }
+                });
     }
 
     /** 自動で戻す処理から、すでに前面にいる画面へ届く。固定表示に戻す。 */
@@ -373,6 +398,7 @@ public class MainActivity extends Activity {
                 WebView source = web;
                 int generation = pageGeneration;
                 remoteBoard = new KioskRemoteView(this, root, source, origin, token, id, "control".equals(mode),
+                        offer.optBoolean("input_results"),
                         () -> source == web && generation == pageGeneration, () -> remoteBoard = null);
             }
         });
