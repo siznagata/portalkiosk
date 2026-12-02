@@ -45,6 +45,11 @@
             </intent-filter>
         </activity>
 
+        <activity android:name=".WakeScreenActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <receiver
             android:name=".UpdateResultReceiver"
             android:exported="false" />

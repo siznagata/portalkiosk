@@ -1,6 +1,7 @@
 package jp.siztec.portalkiosk;
 
 import android.app.ActivityManager;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -34,12 +35,15 @@ import javax.net.ssl.HttpsURLConnection;
 
 final class KioskMonitor implements SensorEventListener {
     private static final long REPORT_MS = 30_000;
+    private static final long SCREEN_REPORT_MIN_MS = 21_000;
+    private static final long SLEEP_TRANSITION_MS = 90_000;
     private static final long FACE_DOWN_MS = 30_000;
     private static final long SENSOR_GAP_MS = 2_000;
     private static final Object SEQUENCE_LOCK = new Object();
 
     private final Context context;
     private final PowerManager.WakeLock wakeLock;
+    private final PowerManager.WakeLock transitionWakeLock;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final SensorManager sensors;
@@ -51,29 +55,52 @@ final class KioskMonitor implements SensorEventListener {
     private double filteredX, filteredY, filteredZ;
     private String sensorRegistration;
     private boolean busy;
+    private boolean screenReportPending;
+    private long lastReportFinishedAt = -SCREEN_REPORT_MIN_MS;
     private boolean closed;
     private String resultId;
     private boolean result;
     private String resultUrl;
     private final Runnable tick = this::report;
+    private final BroadcastReceiver screenChanges = new BroadcastReceiver() {
+        @Override public void onReceive(Context receiverContext, Intent intent) {
+            if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction()) && KioskPolicy.isDeviceOwner(context)) {
+                transitionWakeLock.acquire(SLEEP_TRANSITION_MS);
+            } else if (transitionWakeLock.isHeld()) {
+                transitionWakeLock.release();
+            }
+            reportScreenChange();
+        }
+    };
 
     KioskMonitor(Context context) {
         this.context = context;
         sensors = context.getSystemService(SensorManager.class);
-        wakeLock = context.getSystemService(PowerManager.class).newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK, "portalkiosk:telemetry");
+        PowerManager power = context.getSystemService(PowerManager.class);
+        wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "portalkiosk:telemetry");
         wakeLock.setReferenceCounted(false);
+        transitionWakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "portalkiosk:sleep-transition");
+        transitionWakeLock.setReferenceCounted(false);
     }
 
     void start() {
+        IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            context.registerReceiver(screenChanges, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            context.registerReceiver(screenChanges, filter);
+        }
         handler.post(tick);
     }
 
     void stop() {
         closed = true;
+        context.unregisterReceiver(screenChanges);
         handler.removeCallbacks(tick);
         if (sensors != null) sensors.unregisterListener(this);
         if (wakeLock.isHeld()) wakeLock.release();
+        if (transitionWakeLock.isHeld()) transitionWakeLock.release();
         worker.shutdownNow();
     }
 
@@ -137,6 +164,16 @@ final class KioskMonitor implements SensorEventListener {
         return origin.build();
     }
 
+    private void reportScreenChange() {
+        if (closed) return;
+        if (busy) {
+            screenReportPending = true;
+            return;
+        }
+        handler.removeCallbacks(tick);
+        handler.postDelayed(tick, Math.max(500, lastReportFinishedAt + SCREEN_REPORT_MIN_MS - SystemClock.elapsedRealtime()));
+    }
+
     private void report() {
         handler.postDelayed(tick, REPORT_MS);
         String url = Config.url(context);
@@ -165,7 +202,9 @@ final class KioskMonitor implements SensorEventListener {
                 busy = false;
                 return;
             }
-            JSONObject payload = sample(KioskTelemetryService.activity() == activity ? state : "unknown", battery);
+            boolean sameActivity = KioskTelemetryService.activity() == activity;
+            boolean wakeReady = sameActivity && activity != null && activity.canWakeSleepingBoard(server);
+            JSONObject payload = sample(sameActivity ? state : "unknown", battery, wakeReady);
             String durableId = KioskOperationReceipt.id(context);
             Boolean durableResult = durableId == null ? null : KioskOperationReceipt.outcome(context);
             if (durableResult != null) {
@@ -192,7 +231,14 @@ final class KioskMonitor implements SensorEventListener {
                 } catch (Exception ignored) {
                     // 次の周期に最新の状態を送る。専用URLや例外の本文は記録しない。
                 } finally {
-                    handler.post(() -> busy = false);
+                    handler.post(() -> {
+                        busy = false;
+                        lastReportFinishedAt = SystemClock.elapsedRealtime();
+                        if (screenReportPending) {
+                            screenReportPending = false;
+                            reportScreenChange();
+                        }
+                    });
                 }
             });
         };
@@ -223,7 +269,7 @@ final class KioskMonitor implements SensorEventListener {
                 });
     }
 
-    private JSONObject sample(String boardState, Intent battery) {
+    private JSONObject sample(String boardState, Intent battery, boolean wakeReady) {
         long now = SystemClock.elapsedRealtime();
         Display displayDevice = context.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
         int display = displayDevice == null ? Display.STATE_UNKNOWN : displayDevice.getState();
@@ -235,7 +281,8 @@ final class KioskMonitor implements SensorEventListener {
             payload.put("configurable_sensor", true);
             payload.put("face_down_degrees", angle);
             boolean owner = KioskPolicy.isDeviceOwner(context);
-            payload.put("capabilities", 1 | (android.os.Build.VERSION.SDK_INT >= 29 ? 32 : 0)
+            payload.put("capabilities", 1 | (android.os.Build.VERSION.SDK_INT >= 29 ? 32 | 64 : 0)
+                    | (wakeReady ? 128 : 0)
                     | (owner && android.os.Build.VERSION.SDK_INT >= 28 ? 2 : 0)
                     | (owner ? 4 : 0) | (owner && Updater.isEnabled() ? 8 : 0)
                     | (owner && android.os.Build.VERSION.SDK_INT >= 28 ? 16 : 0));

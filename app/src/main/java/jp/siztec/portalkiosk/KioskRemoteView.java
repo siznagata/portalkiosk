@@ -217,10 +217,16 @@ final class KioskRemoteView {
     }
 
     private void apply(JSONObject gesture) {
+        String kind = gesture.optString("kind");
+        if ("reload".equals(kind) || "photo".equals(kind)) {
+            board.evaluateJavascript("if (" + PROOF + ") document.querySelector("
+                    + "'[data-kiosk-board=current][data-kiosk-remote] [data-kiosk-remote-action="
+                    + kind + "]')?.click()", null);
+            return;
+        }
         double x = gesture.optDouble("x");
         double y = gesture.optDouble("y");
         if (!coordinate(x) || !coordinate(y)) return;
-        String kind = gesture.optString("kind");
         if ("tap".equals(kind)) {
             board.evaluateJavascript("if (" + PROOF + ") document.elementFromPoint(innerWidth*" + x + ",innerHeight*" + y
                     + ")?.closest('[data-kiosk-remote-action=reload],[data-kiosk-remote-action=photo]')?.click()", null);

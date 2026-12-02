@@ -2,6 +2,7 @@ package jp.siztec.portalkiosk;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -12,6 +13,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.text.InputType;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -58,6 +60,7 @@ public class MainActivity extends Activity {
     private KioskRemoteView remoteBoard;
     private boolean managedUpdate;
     private boolean trustedBoard;
+    private String wakeBoardUrl;
     private volatile boolean active;
     private int recoveryAttempts;
     private boolean recoveryFailed;
@@ -166,6 +169,7 @@ public class MainActivity extends Activity {
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
         trustedBoard = false;
+        wakeBoardUrl = null;
         recoveringBoard = false;
         lastTouchAt = SystemClock.elapsedRealtime();
         KioskTelemetryService.recordTouch(lastTouchAt);
@@ -175,6 +179,7 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        wakeBoardUrl = null;
         if (remoteBoard != null) {
             if (event.getAction() == android.view.KeyEvent.ACTION_UP
                     && event.getKeyCode() == android.view.KeyEvent.KEYCODE_BACK) remoteBoard.close(true);
@@ -308,7 +313,7 @@ public class MainActivity extends Activity {
     }
 
     void readTelemetryBoard(Uri origin, ValueCallback<String> result) {
-        if (!active && getWindowManager().getDefaultDisplay().getState() != android.view.Display.STATE_OFF) {
+        if (canWakeSleepingBoard(origin) || (!active && displayState() != Display.STATE_OFF)) {
             result.onReceiveValue("unknown");
         } else {
             readBoardState(origin, result);
@@ -343,6 +348,7 @@ public class MainActivity extends Activity {
                     handler.removeCallbacks(timeout);
                     trustedBoard = active && touch == lastTouchAt && source == web && url.equals(source.getUrl())
                             && ("\"current\"".equals(value) || "\"unavailable\"".equals(value));
+                    if (active && hasWindowFocus()) wakeBoardUrl = trustedBoard ? url : null;
                     if (source != web || !url.equals(source.getUrl()) || touch != lastTouchAt) result.onReceiveValue("unknown");
                     else if ("\"current\"".equals(value)) {
                         recoveryAttempts = 0;
@@ -374,6 +380,10 @@ public class MainActivity extends Activity {
 
     void applyKioskCommand(Uri origin, long deadline, JSONObject command, ValueCallback<Boolean> result) {
         String kind = command.optString("kind");
+        if ("wake_screen".equals(kind) && canWakeSleepingBoard(origin)) {
+            wakeDisplay(deadline, result);
+            return;
+        }
         String id = command.optString("id");
         int brightness = command.optInt("brightness");
         WebView source = web;
@@ -383,8 +393,7 @@ public class MainActivity extends Activity {
             boolean recover = "return_board".equals(kind) && "recovery_failed".equals(state)
                     && recoveryFailed && source == null;
             boolean onBoard = "current".equals(state) || ("unavailable".equals(state) && (wake || "return_board".equals(kind)));
-            boolean asleep = wake && KioskPolicy.isDeviceOwner(this)
-                    && getWindowManager().getDefaultDisplay().getState() == android.view.Display.STATE_OFF;
+            boolean asleep = wake && KioskPolicy.isDeviceOwner(this) && displayState() == Display.STATE_OFF;
             if ((!onBoard && !recover) || source != web || (!active && !asleep) || (!wake && !hasWindowFocus()) || touch != lastTouchAt
                     || remoteBoard != null || managedUpdate
                     || filePathCallback != null || pendingCameraRequest != null
@@ -392,24 +401,8 @@ public class MainActivity extends Activity {
                 result.onReceiveValue(false);
                 return;
             }
-            if ("wake_screen".equals(kind)) {
-                if (android.os.Build.VERSION.SDK_INT >= 27) setTurnScreenOn(true);
-                else getWindow().addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
-                if (getWindowManager().getDefaultDisplay().getState() != android.view.Display.STATE_ON) {
-                    Intent wakeIntent = new Intent(this, MainActivity.class);
-                    wakeIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
-                    try {
-                        startActivity(wakeIntent);
-                    } catch (RuntimeException failure) {
-                        // 許可されない機種では下のディスプレイ判定が失敗を返す。
-                    }
-                }
-                handler.postDelayed(() -> {
-                    boolean lit = getWindowManager().getDefaultDisplay().getState() == android.view.Display.STATE_ON;
-                    if (android.os.Build.VERSION.SDK_INT >= 27) setTurnScreenOn(false);
-                    else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
-                    result.onReceiveValue(lit);
-                }, 1_000);
+            if (wake) {
+                wakeDisplay(deadline, result);
             } else if ("return_board".equals(kind)) {
                 int before = pageGeneration;
                 if (recover) {
@@ -447,6 +440,42 @@ public class MainActivity extends Activity {
                 result.onReceiveValue(false);
             }
         });
+    }
+
+    private int displayState() {
+        return getWindowManager().getDefaultDisplay().getState();
+    }
+
+    boolean canWakeSleepingBoard(Uri origin) {
+        return displayState() == Display.STATE_OFF && web != null && wakeBoardUrl != null
+                && wakeBoardUrl.equals(web.getUrl()) && origin.equals(KioskMonitor.origin(Uri.parse(wakeBoardUrl)))
+                && !isFinishing() && !isDestroyed() && remoteBoard == null && !managedUpdate
+                && filePathCallback == null && pendingCameraRequest == null && returnTask == null
+                && KioskPolicy.isDeviceOwner(this)
+                && getSystemService(ActivityManager.class).getLockTaskModeState() == ActivityManager.LOCK_TASK_MODE_LOCKED;
+    }
+
+    private void wakeDisplay(long deadline, ValueCallback<Boolean> result) {
+        if (SystemClock.elapsedRealtime() >= deadline) {
+            result.onReceiveValue(false);
+        } else if (displayState() == Display.STATE_ON) {
+            result.onReceiveValue(true);
+        } else if (!KioskPolicy.isDeviceOwner(this)) {
+            result.onReceiveValue(false);
+        } else {
+            try {
+                startActivity(new Intent(this, WakeScreenActivity.class));
+                awaitScreenOn(Math.min(deadline, SystemClock.elapsedRealtime() + 8_000), result);
+            } catch (RuntimeException failure) {
+                result.onReceiveValue(false);
+            }
+        }
+    }
+
+    private void awaitScreenOn(long deadline, ValueCallback<Boolean> result) {
+        if (displayState() == Display.STATE_ON) result.onReceiveValue(true);
+        else if (isDestroyed() || SystemClock.elapsedRealtime() >= deadline) result.onReceiveValue(false);
+        else handler.postDelayed(() -> awaitScreenOn(deadline, result), 200);
     }
 
     private void offerLocalSettings(boolean bluetooth, long deadline, ValueCallback<Boolean> result) {
@@ -628,6 +657,7 @@ public class MainActivity extends Activity {
     // ---- 画面の組み立て ----
 
     private void render() {
+        wakeBoardUrl = null;
         KioskTelemetryService.sync(this);
         root.removeAllViews();
         if (web != null) {
@@ -874,6 +904,7 @@ public class MainActivity extends Activity {
         @Override
         public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
             trustedBoard = false;
+            wakeBoardUrl = null;
             if (recoveringBoard && !java.util.Objects.equals(Config.url(MainActivity.this), url)) {
                 Uri uri = Uri.parse(url);
                 if (!isAllowedUri(uri) || !("/".equals(uri.getPath()) || "/signage".equals(uri.getPath()))) {
@@ -887,6 +918,7 @@ public class MainActivity extends Activity {
         @Override
         public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
             if (view != web) return true;
+            wakeBoardUrl = null;
             boolean recover = (trustedBoard || recoveringBoard) && active
                     && filePathCallback == null && pendingCameraRequest == null;
             trustedBoard = false;
