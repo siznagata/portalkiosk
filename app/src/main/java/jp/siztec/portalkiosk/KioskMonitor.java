@@ -41,6 +41,10 @@ final class KioskMonitor implements SensorEventListener {
     private static final long SENSOR_GAP_MS = 2_000;
     /** 明るさがこの値（lux）未満の状態が続くと、画面の前を物が覆っているとみなす。 */
     private static final float COVERED_LUX = 2f;
+    /** 普段（直近10分の最大）の明るさがこの値以上のとき、その30%未満への低下も「覆われている」とみなす。 */
+    private static final float BASELINE_MIN_LUX = 30f;
+    private static final float BASELINE_RATIO = 0.3f;
+    private static final long BASELINE_WINDOW_MS = 10 * 60_000;
     private static final long COVERED_MS = 30_000;
     private static final Object SEQUENCE_LOCK = new Object();
 
@@ -54,6 +58,9 @@ final class KioskMonitor implements SensorEventListener {
     private long faceDownSince = -1;
     private long darkSince = -1;
     private boolean lightKnown;
+    private float lastLux;
+    /** 直近の明るさの記録（時刻, lux）。薄い紙のように光が透ける覆いは、普段の明るさからの低下で見分ける。 */
+    private final java.util.ArrayDeque<float[]> luxHistory = new java.util.ArrayDeque<>();
     private int angle;
     private boolean accelerometer;
     private boolean validSensor;
@@ -107,6 +114,7 @@ final class KioskMonitor implements SensorEventListener {
     private void startLightSensor() {
         darkSince = -1;
         lightKnown = false;
+        luxHistory.clear();
         if (sensors == null) return;
         Sensor light = sensors.getDefaultSensor(Sensor.TYPE_LIGHT);
         if (light == null) return;
@@ -152,8 +160,20 @@ final class KioskMonitor implements SensorEventListener {
     public void onSensorChanged(SensorEvent event) {
         if (event.sensor.getType() == Sensor.TYPE_LIGHT) {
             lightKnown = true;
-            if (event.values[0] >= COVERED_LUX) darkSince = -1;
-            else if (darkSince < 0) darkSince = SystemClock.elapsedRealtime();
+            float lux = event.values[0];
+            long at = SystemClock.elapsedRealtime();
+            lastLux = lux;
+            // 覆われている間は、普段の明るさの記録を更新・削除しない（解除されるまで基準を保つ）。
+            float baseline = 0;
+            for (float[] entry : luxHistory) baseline = Math.max(baseline, entry[1]);
+            boolean dark = lux < COVERED_LUX || (baseline >= BASELINE_MIN_LUX && lux < baseline * BASELINE_RATIO);
+            if (!dark) {
+                darkSince = -1;
+                luxHistory.addLast(new float[] {at, lux});
+                while (!luxHistory.isEmpty() && at - luxHistory.peekFirst()[0] > BASELINE_WINDOW_MS) luxHistory.removeFirst();
+            } else if (darkSince < 0) {
+                darkSince = at;
+            }
             return;
         }
         long at = TimeUnit.NANOSECONDS.toMillis(event.timestamp);
@@ -333,6 +353,7 @@ final class KioskMonitor implements SensorEventListener {
             Boolean faceDownNow = faceDown(now);
             payload.put("face_down", faceDownNow);
             payload.put("covered", covered(Boolean.TRUE.equals(faceDownNow), screenOn));
+            if (lightKnown) payload.put("light_lux", Math.max(0, Math.min(200_000, Math.round(lastLux))));
             payload.put("board_state", boardState);
             long lastTouchAt = KioskTelemetryService.lastTouch();
             if (lastTouchAt >= 0 && now - lastTouchAt <= TimeUnit.DAYS.toMillis(1)) {
