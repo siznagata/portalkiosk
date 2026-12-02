@@ -21,6 +21,7 @@ import android.view.Gravity;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -112,6 +113,7 @@ public final class KioskAccessibilityService extends AccessibilityService {
         private long contact = startedAt;
         private boolean closed;
         private JSONObject receipt;
+        private String note = "starting";
         private LinearLayout bar;
         private final Runnable tick = this::step;
 
@@ -152,14 +154,35 @@ public final class KioskAccessibilityService extends AccessibilityService {
             }
         }
 
-        private boolean inSettings() {
+        /** 前面のウィンドウのパッケージ名。取得できないときは null。 */
+        private String foregroundPackage() {
             AccessibilityNodeInfo root = getRootInActiveWindow();
-            if (root == null) return false;
+            if (root == null) {
+                for (AccessibilityWindowInfo window : getWindows()) {
+                    if (window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION || !(window.isActive() || window.isFocused())) continue;
+                    root = window.getRoot();
+                    if (root != null) break;
+                }
+            }
+            if (root == null) return null;
             try {
-                return SETTINGS_PACKAGE.contentEquals(root.getPackageName() == null ? "" : root.getPackageName());
+                return root.getPackageName() == null ? null : root.getPackageName().toString();
             } finally {
                 root.recycle();
             }
+        }
+
+        private boolean inSettings() {
+            String pkg = foregroundPackage();
+            if (pkg == null) {
+                note = "no_window";
+                return false;
+            }
+            if (!SETTINGS_PACKAGE.equals(pkg)) {
+                note = "not_settings:" + pkg.replaceAll("[^A-Za-z0-9_.]", "_");
+                return false;
+            }
+            return true;
         }
 
         private void step() {
@@ -189,7 +212,9 @@ public final class KioskAccessibilityService extends AccessibilityService {
                             ColorSpace space = result.getColorSpace();
                             Bitmap hardware = Bitmap.wrapHardwareBuffer(buffer, space);
                             if (hardware != null) jpeg = toJpeg(hardware);
-                        } catch (RuntimeException ignored) {
+                            note = jpeg == null ? "shot_convert_failed" : "ok";
+                        } catch (RuntimeException failure) {
+                            note = "shot_exception_" + failure.getClass().getSimpleName();
                             jpeg = null;
                         } finally {
                             buffer.close();
@@ -199,10 +224,12 @@ public final class KioskAccessibilityService extends AccessibilityService {
 
                     @Override
                     public void onFailure(int errorCode) {
+                        note = "shot_error_" + errorCode;
                         transmit(null);
                     }
                 });
             } catch (RuntimeException failure) {
+                note = "shot_call_" + failure.getClass().getSimpleName();
                 transmit(null);
             }
         }
@@ -230,11 +257,15 @@ public final class KioskAccessibilityService extends AccessibilityService {
 
         private void transmit(byte[] jpeg) {
             JSONObject sentReceipt = receipt;
+            String sentNote = note.replaceAll("[^A-Za-z0-9_.:]", "_");
+            if (sentNote.length() > 80) sentNote = sentNote.substring(0, 80);
+            final String noteToSend = sentNote;
             worker.execute(() -> {
                 JSONObject response = null;
                 try {
                     JSONObject payload = new JSONObject().put("id", lease)
-                            .put("state", jpeg == null ? "loading" : "ready").put("accepts_input_results", true);
+                            .put("state", jpeg == null ? "loading" : "ready").put("accepts_input_results", true)
+                            .put("note", noteToSend);
                     if (sentReceipt != null) payload.put("input_result", sentReceipt);
                     if (jpeg != null) {
                         payload.put("frame", android.util.Base64.encodeToString(jpeg, android.util.Base64.NO_WRAP));
